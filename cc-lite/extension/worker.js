@@ -129,10 +129,19 @@ async function composerSend(url,message,deadline){
 }
 
 function badge(text) { void chrome.action.setBadgeText({text}).catch(() => {}); }
-async function eligible(a) {
-  const tabs = (await chrome.tabs.query({})).filter(t => t.url === a.url);
-  const t = tabs[0];
-  return tabs.length === 1 && t.id === a.tab && !t.active && !t.discarded && t.status === "complete";
+async function tabGate(a) {
+  let tab;
+  try { tab = await chrome.tabs.get(a.tab); }
+  catch { return "TARGET_CLOSED"; }
+  if (!tab.url) return "TARGET_URL_NOT_VISIBLE";
+  if (tab.url !== a.url) return "TARGET_URL_CHANGED";
+  if (tab.active) return "TARGET_STILL_ACTIVE";
+  if (tab.discarded) return "TARGET_DISCARDED";
+  if (tab.status !== "complete") return "TARGET_LOADING";
+  const matches = (await chrome.tabs.query({url:a.url})).filter(t => t.url === a.url);
+  if (matches.length > 1) return "DUPLICATE_TARGET_TABS";
+  if (matches.length !== 1 || matches[0].id !== a.tab) return "TARGET_NOT_UNIQUE";
+  return "TARGET_READY";
 }
 function stop(a, text) {
   if (current !== a) return;
@@ -146,17 +155,26 @@ async function tick(a) {
   if (current !== a || a.stage !== "idle") return;
   if (Date.now() >= a.deadline) return stop(a, "");
   try {
-    if (await eligible(a) && current === a) {
+    clearTimeout(a.timer);
+    a.stage = "probe";
+    const gate = await tabGate(a);
+    if (current !== a) return;
+    if (gate === "TARGET_READY") {
       a.stage = "claim";
       a.port.postMessage({op:"claim",url:a.url});
-    } else if (current === a) a.timer = setTimeout(() => void tick(a), 300);
+    } else {
+      a.stage = "inspect";
+      a.port.postMessage({op:"inspect",url:a.url,reason:gate});
+    }
   } catch { stop(a, "!"); }
 }
 async function dispatch(a, job) {
   let invoked = false;
   let result = {outcome:"NOT_SENT",reason:"TAB_NOT_READY"};
   try {
-    if (Date.now() < a.deadline && await eligible(a) && current === a) {
+    const gate = await tabGate(a);
+    if (gate !== "TARGET_READY") result = {outcome:"NOT_SENT",reason:gate};
+    if (Date.now() < a.deadline && gate === "TARGET_READY" && current === a) {
       invoked = true;
       const out = await chrome.scripting.executeScript({
         target:{tabId:a.tab}, func:composerSend, args:[a.url,job.text,a.deadline]});
@@ -206,4 +224,10 @@ function connectArmed(tab) {
     port.postMessage({op:"arm",url});
   } catch { badge("!"); }
 }
+function wakeOnTabEvent() { if (current?.stage === "idle") void tick(current); }
+chrome.tabs.onActivated.addListener(wakeOnTabEvent);
+chrome.tabs.onUpdated.addListener((id, change) => {
+  if (current?.tab === id || change.url === current?.url) wakeOnTabEvent();
+});
+chrome.tabs.onRemoved.addListener(wakeOnTabEvent);
 chrome.action.onClicked.addListener(tab => void arm(tab));

@@ -14,6 +14,27 @@ FIXTURE = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/fixture/[a-z0-9-]+")
 LIVE = re.compile(r"https://chatgpt\.com/c/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 OUTCOMES = {"NOT_SENT", "CLICKED_UNVERIFIED", "UNKNOWN"}
 TERMINAL = OUTCOMES | {"EXPIRED", "CANCELLED"}
+TAB_GATES = {"TARGET_CLOSED", "TARGET_URL_NOT_VISIBLE", "TARGET_URL_CHANGED",
+             "TARGET_STILL_ACTIVE", "TARGET_DISCARDED", "TARGET_LOADING",
+             "DUPLICATE_TARGET_TABS", "TARGET_NOT_UNIQUE"}
+
+
+def heartbeat(state, arm, reason, min_interval=1):
+    """Write codes only; no addresses, conversation content or tab identifiers."""
+    now = time.time()
+    if arm.get("last_reason") == reason and now - arm.get("last_report", 0) < min_interval:
+        return
+    row = {"state": reason, "at": now}
+    tmp = state / ("readiness-" + uuid.uuid4().hex + ".tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as file:
+            json.dump(row, file)
+        tmp.replace(state / "readiness.json")
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return
+    arm.update(last_reason=reason, last_report=now)
 
 
 def database(state):
@@ -53,15 +74,23 @@ def operate(state, request, arm):
         if arm or request.get("url") != cfg["url"]:
             return {"ok": False}
         arm.update(url=cfg["url"], until=time.monotonic() + 120)
+        heartbeat(state, arm, "ARMED")
         return {"ok": True}
     if not arm or request.get("url") != arm.get("url") or cfg["url"] != arm.get("url"):
         return {"ok": False}
+    if op == "inspect":
+        reason = request.get("reason")
+        if reason not in TAB_GATES or time.monotonic() >= arm["until"]:
+            return {"ok": False}
+        heartbeat(state, arm, reason)
+        return {"ok": True}
     with contextlib.closing(database(state)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         expire(db)
         if op == "claim":
             if arm.get("job") or time.monotonic() >= arm["until"]:
                 return {"ok": False}
+            heartbeat(state, arm, "TARGET_READY")
             row = db.execute("SELECT id,text FROM jobs WHERE status='QUEUED'").fetchone()
             if not row:
                 return {"ok": True}
@@ -142,6 +171,7 @@ def main():
     init.add_argument("url")
     init.add_argument("--live", action="store_true")
     sub.add_parser("native")
+    sub.add_parser("ready")
     send = sub.add_parser("send")
     send.add_argument("--file", type=Path, help="UTF-8 message file, defaults to stdin")
     for action in ("status", "cancel"):
@@ -160,6 +190,11 @@ def main():
         elif args.action == "native":
             native(state)
             return
+        elif args.action == "ready":
+            file = state / "readiness.json"
+            result = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {"state": "NO_ARM_CONTACT"}
+            if "at" in result:
+                result["age_seconds"] = round(time.time() - result["at"], 1)
         elif args.action == "send":
             if args.file is not None:
                 with args.file.open("rb") as file:

@@ -87,7 +87,9 @@ const mock = {
   action:{setBadgeText:async()=>{},onClicked:{addListener:fn=>listener=fn}},
   permissions:{request:async()=>true},
   runtime:{connectNative:name=>{assert.equal(name,"com.sirrosa.clementine_cc_lite");return nativePort();}},
-  tabs:{query:async()=>tabs()},
+  tabs:{query:async({url}={})=>tabs().filter(t=>!url||t.url===url),
+    get:async id=>tabs().find(t=>t.id===id),
+    onActivated:event(),onUpdated:event(),onRemoved:event()},
   scripting:{executeScript:async ({target,func,args})=>{
     assert.equal(target.tabId,1);
     assert.equal(selected,2);
@@ -118,9 +120,11 @@ async function arm(target=1) {
   const id = queue("Jedna wiadomość\nz polskimi znakami");
   await sleep(500);
   assert.equal(read(id).status,"QUEUED");
-  duplicate=true;selected=2;await sleep(550);
+  assert.equal(command(["ready"]).state,"TARGET_STILL_ACTIVE");
+  duplicate=true;selected=2;mock.tabs.onActivated.emit({tabId:2});await sleep(550);
   assert.equal(read(id).status,"QUEUED");
-  duplicate=false;
+  assert.equal(command(["ready"]).state,"DUPLICATE_TARGET_TABS");
+  duplicate=false;mock.tabs.onRemoved.emit(3);
   const done=await until(()=>read(id),terminal);
   assert.equal(done.status,"CLICKED_UNVERIFIED");
   assert.equal(clicks,1);
