@@ -81,8 +81,7 @@ def run():
             try:
                 worker = ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event("serviceworker")
                 ext_id = worker.url.split("/")[2]
-                for browser in ("chromium", "google-chrome", "google-chrome-for-testing"):
-                    install(state, ext_id, home / f".config/{browser}/NativeMessagingHosts/{HOST}.json")
+                install(state, ext_id, top / "profile" / "NativeMessagingHosts" / f"{HOST}.json")
                 target = ctx.new_page()
                 target.goto(url)
                 foreground = ctx.new_page()
@@ -95,7 +94,10 @@ def run():
                 def active_url():
                     return worker.evaluate("async () => (await chrome.tabs.query({active:true}))[0].url")
 
-                target.bring_to_front()
+                def activate(dest):
+                    worker.evaluate("async url => { const t = (await chrome.tabs.query({})).find(t => t.url === url); await chrome.tabs.update(t.id, {active:true}); }", dest)
+
+                activate(url)
                 arm(url)
                 wait_for(lambda: worker.evaluate("() => current?.stage"), lambda stage: stage == "idle")
                 msg = "CC Lite — real Chrome fixture; raz"
@@ -104,7 +106,7 @@ def run():
                 time.sleep(0.6)
                 assert status(state, job)["status"] == "QUEUED", "active tab must not be sent to"
                 start = time.time()
-                foreground.bring_to_front()
+                activate(base + "/fixture/other")
                 result = wait_for(lambda: status(state, job), lambda x: x["status"] not in {"QUEUED", "CLAIMED"})
                 assert result["status"] == "CLICKED_UNVERIFIED", result
                 wait_for(lambda: received, bool)
@@ -114,10 +116,10 @@ def run():
                 assert foreground.locator("#prompt-textarea").inner_text() == ""
 
                 target.locator("#prompt-textarea").evaluate("(el) => { el.textContent = 'do not overwrite'; }")
-                target.bring_to_front()
+                activate(url)
                 arm(url)
                 wait_for(lambda: worker.evaluate("() => current?.stage"), lambda stage: stage == "idle")
-                foreground.bring_to_front()
+                activate(base + "/fixture/other")
                 job2 = enqueue(state, "must not send")["id"]
                 result2 = wait_for(lambda: status(state, job2), lambda x: x["status"] not in {"QUEUED", "CLAIMED"})
                 assert (result2["status"], result2["reason"]) == ("NOT_SENT", "DRAFT_PRESENT"), result2
