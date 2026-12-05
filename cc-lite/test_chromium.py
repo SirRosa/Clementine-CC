@@ -16,14 +16,18 @@ from bridge import enqueue, status
 from register_host import HOST, install
 
 ROOT = Path(__file__).parent.resolve()
-HTML = b"""<!doctype html><meta charset=utf-8><title>CC Lite test only</title>
-<form><div id=prompt-textarea contenteditable=true></div>
-<button type=button data-testid=send-button>Send</button></form>
+TEMPLATE = """<!doctype html><meta charset=utf-8><title>CC Lite test only</title>
+<form>%%EDITOR%%
+<button type=button %%BUTTON%% disabled>Send</button></form>
 <script>
-document.querySelector('button').onclick = () => {
-  const box = document.querySelector('#prompt-textarea');
-  fetch(location.pathname, {method:'POST', body:box.innerText});
-  box.textContent = '';
+const box = document.querySelector('.test-editor');
+const button = document.querySelector('button');
+const value = () => box.tagName === 'TEXTAREA' ? box.value : box.innerText;
+box.addEventListener('input', () => {button.disabled = !value().trim();});
+button.onclick = () => {
+  fetch(location.pathname, {method:'POST', body:value()});
+  if(box.tagName === 'TEXTAREA') box.value = ''; else box.textContent = '';
+  button.disabled = true;
 };
 </script>"""
 
@@ -38,7 +42,11 @@ def wait_for(get, until, timeout=15):
     raise AssertionError(f"condition not met; last status: {v}")
 
 
-def run():
+def run(kind):
+    editor = ('<textarea class=test-editor data-testid=composer-input></textarea>' if kind == "textarea"
+              else '<div class=test-editor id=prompt-textarea contenteditable=true></div>')
+    button = 'aria-label="Send prompt"' if kind == "textarea" else 'data-testid=send-button'
+    html = TEMPLATE.replace("%%EDITOR%%", editor).replace("%%BUTTON%%", button).encode()
     received = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -46,7 +54,7 @@ def run():
             self.send_response(200)
             self.send_header("Content-Type", "text/html;charset=utf-8")
             self.end_headers()
-            self.wfile.write(HTML)
+            self.wfile.write(html)
 
         def do_POST(self):
             received.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
@@ -117,9 +125,9 @@ def run():
                 assert received == [("/fixture/authorized", msg)], received
                 assert active_url() == base + "/fixture/other"
                 assert not target.evaluate("document.hasFocus()"), "The recipient acquired real document focus"
-                assert foreground.locator("#prompt-textarea").inner_text() == ""
+                assert foreground.locator(".test-editor").evaluate("(el) => el.tagName === 'TEXTAREA' ? el.value : el.innerText") == ""
 
-                target.locator("#prompt-textarea").evaluate("(el) => { el.textContent = 'do not overwrite'; }")
+                target.locator(".test-editor").evaluate("(el) => { if(el.tagName === 'TEXTAREA') el.value = 'do not overwrite'; else el.textContent = 'do not overwrite'; }")
                 activate(url)
                 arm(url)
                 wait_for(lambda: worker.evaluate("() => current?.stage"), lambda stage: stage == "idle")
@@ -127,14 +135,14 @@ def run():
                 job2 = enqueue(state, "must not send")["id"]
                 result2 = wait_for(lambda: status(state, job2), lambda x: x["status"] not in {"QUEUED", "CLAIMED"})
                 assert (result2["status"], result2["reason"]) == ("NOT_SENT", "DRAFT_PRESENT"), result2
-                assert target.locator("#prompt-textarea").inner_text() == "do not overwrite"
+                assert target.locator(".test-editor").evaluate("(el) => el.tagName === 'TEXTAREA' ? el.value : el.innerText") == "do not overwrite"
                 assert received == [("/fixture/authorized", msg)]
 
                 arm(base + "/fixture/other")
                 time.sleep(0.6)
                 assert worker.evaluate("() => current === null")
                 assert len(received) == 1
-                print("PASS: native pipe, background delivery, exact target, foreground unchanged, draft preserved, unconfigured target refused")
+                print(f"PASS [{kind}]: native pipe, background delivery, exact target, foreground unchanged, draft preserved, unconfigured target refused")
                 print(f"background-to-click in Chromium: {(result['finished'] - start)*1000:.0f} ms, excluding intentional foreground delay (local fixture only)")
             finally:
                 ctx.close()
@@ -144,4 +152,5 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run("editable")
+    run("textarea")
