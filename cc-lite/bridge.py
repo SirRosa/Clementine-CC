@@ -16,7 +16,8 @@ OUTCOMES = {"NOT_SENT", "CLICKED_UNVERIFIED", "UNKNOWN"}
 TERMINAL = OUTCOMES | {"EXPIRED", "CANCELLED"}
 TAB_GATES = {"TARGET_CLOSED", "TARGET_URL_NOT_VISIBLE", "TARGET_URL_CHANGED",
              "TARGET_STILL_ACTIVE", "TARGET_DISCARDED", "TARGET_LOADING",
-             "DUPLICATE_TARGET_TABS", "TARGET_NOT_UNIQUE"}
+             "DUPLICATE_TARGET_TABS", "TARGET_NOT_UNIQUE", "EDITOR_INITIALIZING",
+             "EDITOR_PROBE_REJECTED", "EDITOR_WAIT_EXPIRED"}
 
 
 def heartbeat(state, arm, reason, min_interval=1):
@@ -47,6 +48,11 @@ def database(state):
         id TEXT PRIMARY KEY, text TEXT, status TEXT NOT NULL, expires REAL NOT NULL,
         lease TEXT, queued REAL NOT NULL, claimed REAL, finished REAL, reason TEXT
     )""")
+    if "target" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+        db.execute("BEGIN IMMEDIATE")
+        if "target" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+            db.execute("ALTER TABLE jobs ADD COLUMN target TEXT")
+        db.commit()
     return db
 
 
@@ -56,6 +62,17 @@ def config(state):
     pattern = {"fixture": FIXTURE, "live": LIVE}.get(mode)
     if not pattern or not pattern.fullmatch(url):
         raise ValueError("invalid configured destination")
+    if "routes" in value:
+        routes = value["routes"]
+        if not (value.get("background_tab") is True and value.get("continuous") is True):
+            raise ValueError("named destinations require explicit background continuous mode")
+        if not isinstance(routes, dict) or not routes or len(routes) > 100:
+            raise ValueError("invalid address book")
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,59}", name) or not isinstance(path, str)
+               or not pattern.fullmatch(path) for name, path in routes.items()):
+            raise ValueError("invalid alias or destination URL")
+        if len(set(routes.values())) != len(routes) or url not in routes.values():
+            raise ValueError("duplicate or missing default destination")
     return value
 
 
@@ -64,19 +81,33 @@ def expire(db):
     db.execute("""UPDATE jobs SET status='EXPIRED',text=NULL,finished=?,reason='NO_CLAIM'
         WHERE status='QUEUED' AND expires<=?""", (now, now))
     db.execute("""UPDATE jobs SET status='UNKNOWN',text=NULL,finished=?,reason='NO_RESULT'
-        WHERE status='CLAIMED' AND claimed<=?""", (now, now - 20))
+        WHERE status='CLAIMED' AND claimed<=?""", (now, now - 45))
 
 
 def operate(state, request, arm):
     cfg = config(state)
     op = request.get("op")
     if op == "arm":
-        if arm or request.get("url") != cfg["url"]:
+        if arm:
+            return {"ok": False}
+        if cfg.get("background_tab") is True:
+            pattern = "https://chatgpt.com/*" if cfg["mode"] == "live" else "http://127.0.0.1/*"
+            if request.get("origin") != pattern or request.get("version") != 6:
+                return {"ok": False}
+            continuous = cfg.get("continuous") is True
+            arm.update(url=cfg["url"], until=float("inf") if continuous else time.monotonic() + 120,
+                       lazy=True, continuous=continuous, routes=cfg.get("routes"))
+            heartbeat(state, arm, "WAITING_FOR_JOB")
+            return {"ok": True, "backgroundUrl": cfg["url"], "continuous": continuous}
+        if request.get("url") != cfg["url"]:
             return {"ok": False}
         arm.update(url=cfg["url"], until=time.monotonic() + 120)
         heartbeat(state, arm, "ARMED")
         return {"ok": True}
-    if not arm or request.get("url") != arm.get("url") or cfg["url"] != arm.get("url"):
+    if not arm or cfg["url"] != arm.get("url") or cfg.get("routes") != arm.get("routes"):
+        return {"ok": False}
+    target = arm.get("activeTarget", cfg["url"])
+    if request.get("url") != (cfg["url"] if op == "pending" else target):
         return {"ok": False}
     if op == "inspect":
         reason = request.get("reason")
@@ -87,11 +118,27 @@ def operate(state, request, arm):
     with contextlib.closing(database(state)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         expire(db)
+        if op == "pending" and arm.get("lazy") and not arm.get("job") and time.monotonic() < arm["until"]:
+            heartbeat(state, arm, "WAITING_FOR_JOB")
+            row = db.execute("SELECT id,target FROM jobs WHERE status='QUEUED'").fetchone()
+            if not row:
+                return {"ok": True, "pendingId": None}
+            destination = row["target"] or cfg["url"]
+            if destination not in (arm["routes"].values() if arm.get("routes") else [cfg["url"]]):
+                return {"ok": False}
+            if arm.get("routes") and not row["target"]:
+                return {"ok": False}
+            arm["pendingId"] = row["id"]
+            arm["activeTarget"] = destination
+            return {"ok": True, "pendingId": row["id"], "pendingUrl": destination}
         if op == "claim":
             if arm.get("job") or time.monotonic() >= arm["until"]:
                 return {"ok": False}
             heartbeat(state, arm, "TARGET_READY")
-            row = db.execute("SELECT id,text FROM jobs WHERE status='QUEUED'").fetchone()
+            row = db.execute("SELECT id,text,target FROM jobs WHERE status='QUEUED'").fetchone()
+            if arm.get("lazy") and (not row or row["id"] != request.get("expectedId") or row["id"] != arm.get("pendingId")
+                                    or (row["target"] or cfg["url"]) != target):
+                return {"ok": True, "pendingChanged": True}
             if not row:
                 return {"ok": True}
             key = uuid.uuid4().hex
@@ -99,6 +146,14 @@ def operate(state, request, arm):
                        (key, time.time(), row["id"]))
             arm["job"] = row["id"]
             return {"ok": True, "job": {"id": row["id"], "text": row["text"], "lease": key}}
+        if op == "receipt" and arm.get("job") == request.get("id") and arm.get("job"):
+            row = db.execute("SELECT id FROM jobs WHERE id=? AND lease=? AND status='CLAIMED'",
+                             (arm["job"],request.get("lease"))).fetchone()
+            if not row:
+                return {"ok":False}
+            marker = state / ("confirmed-" + row["id"] + ".json")
+            value = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+            return {"ok":True,"confirmed":value.get("url") == target}
         if op == "finish" and request.get("id") == arm.get("job") and arm.get("job"):
             outcome, reason = request.get("outcome"), request.get("reason")
             if outcome not in OUTCOMES or not isinstance(reason, str) or not re.fullmatch(r"[A-Z_]{1,48}", reason):
@@ -106,7 +161,14 @@ def operate(state, request, arm):
             cur = db.execute("""UPDATE jobs SET status=?,reason=?,finished=?,text=NULL
                 WHERE id=? AND lease=? AND status='CLAIMED'""",
                 (outcome, reason, time.time(), request["id"], request.get("lease")))
-            return {"ok": cur.rowcount == 1}
+            repeat = cur.rowcount == 1 and arm.get("continuous") is True and (
+                outcome == "CLICKED_UNVERIFIED" and reason == "BACKGROUND_TAB_CLOSED")
+            if repeat:
+                arm.pop("job", None)
+                arm.pop("activeTarget", None)
+                arm.pop("pendingId", None)
+                heartbeat(state, arm, "WAITING_FOR_JOB")
+            return {"ok": cur.rowcount == 1, "repeat": repeat}
     return {"ok": False}
 
 
@@ -135,19 +197,25 @@ def native(state):
         writer.flush()
 
 
-def enqueue(state, message):
+def enqueue(state, message, alias=None):
     if not message.strip() or len(message.encode("utf-8")) > 8192 or "\x00" in message:
         raise ValueError("message must contain 1–8192 UTF-8 bytes and no NUL")
     cfg = config(state)
+    routes = cfg.get("routes")
+    if routes is not None and (not isinstance(alias,str) or alias.lower() not in routes):
+        raise ValueError("select a registered recipient alias")
+    if routes is None and alias is not None:
+        raise ValueError("address book is not configured")
+    destination = routes[alias.lower()] if routes is not None else cfg["url"]
     with contextlib.closing(database(state)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         expire(db)
         if db.execute("SELECT 1 FROM jobs WHERE status IN ('QUEUED','CLAIMED')").fetchone():
             raise ValueError("one request is already in progress")
         key, now = uuid.uuid4().hex, time.time()
-        db.execute("INSERT INTO jobs(id,text,status,expires,queued) VALUES(?,?,'QUEUED',?,?)",
-                   (key, message, now + 90, now))
-        return {"id": key, "status": "QUEUED", "target": cfg["url"]}
+        db.execute("INSERT INTO jobs(id,text,status,expires,queued,target) VALUES(?,?,'QUEUED',?,?,?)",
+                   (key, message, now + 90, now, destination))
+        return {"id": key, "status": "QUEUED", "target": destination}
 
 
 def status(state, key, cancel=False):
@@ -174,6 +242,13 @@ def main():
     sub.add_parser("ready")
     send = sub.add_parser("send")
     send.add_argument("--file", type=Path, help="UTF-8 message file, defaults to stdin")
+    send.add_argument("--to", help="Recipient alias from the local address book")
+    sub.add_parser("contacts")
+    confirm = sub.add_parser("confirm-delivery")
+    confirm.add_argument("id")
+    confirm.add_argument("url")
+    confirm.add_argument("user_message_id")
+    confirm.add_argument("assistant_message_id")
     for action in ("status", "cancel"):
         sub.add_parser(action).add_argument("id")
     args = parser.parse_args()
@@ -201,7 +276,28 @@ def main():
                     raw = file.read(8193)
             else:
                 raw = sys.stdin.buffer.read(8193)
-            result = enqueue(state, raw.decode("utf-8"))
+            result = enqueue(state, raw.decode("utf-8"),args.to)
+        elif args.action == "contacts":
+            result = {"contacts":config(state).get("routes",{})}
+        elif args.action == "confirm-delivery":
+            cfg = config(state)
+            if (not re.fullmatch(r"[a-f0-9]{32}",args.id) or args.url not in (cfg.get("routes") or {"default":cfg["url"]}).values()
+                or args.user_message_id == args.assistant_message_id):
+                raise ValueError("invalid delivery confirmation")
+            for ident in (args.user_message_id,args.assistant_message_id):
+                if str(uuid.UUID(ident)) != ident:
+                    raise ValueError("expected canonical message ID")
+            with contextlib.closing(database(state)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                expire(db)
+                row = db.execute("SELECT target FROM jobs WHERE id=? AND status='CLAIMED'",(args.id,)).fetchone()
+                if not row or (row["target"] or cfg["url"]) != args.url:
+                    raise ValueError("request is no longer in progress")
+                tmp = state / ("confirmation-" + uuid.uuid4().hex + ".tmp")
+                with tmp.open("x", encoding="utf-8") as file:
+                    json.dump({"url":args.url,"user":args.user_message_id,"assistant":args.assistant_message_id},file)
+                tmp.replace(state / ("confirmed-" + args.id + ".json"))
+            result = {"confirmed":args.id}
         else:
             result = status(state, args.id, args.action == "cancel")
         print(json.dumps(result, ensure_ascii=True))

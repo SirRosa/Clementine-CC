@@ -13,8 +13,13 @@ function scope(url) {
 
 /* Composer adapted from the independently accepted T03 worker, AST-Command-Center 4d843041.
  * The CC Lite arm, native pipe, exact tab ID and one-shot results are unchanged. */
-async function composerSend(url,message,deadline){
+async function composerSend(url,message,deadline,probeOnly=false){
  const prompt=message.replace(/\r\n?/g,"\n");
+ const priorUsers=[...document.querySelectorAll('[data-message-author-role="user"],[data-turn="user"][data-testid^="conversation-turn-"]')];
+ const priorCount=document.querySelectorAll('[data-message-author-role="user"]').length;
+ const priorIds=priorUsers.filter(el=>el.getAttribute("data-message-id")).map(el=>el.getAttribute("data-message-id"));
+ const normalizedMsg=String(message).replace(/\s+/g," ").trim();
+ const previousMatch=priorUsers.some(el=>String(el.innerText||el.textContent||"").replace(/\s+/g," ").trim()===normalizedMsg);
  let attempted=false,sent=false;
  const bg=()=>!document.hasFocus();
  const result=(status,reason)=>({outcome:status,reason});
@@ -84,6 +89,7 @@ async function composerSend(url,message,deadline){
   if(before)return result("NOT_SENT",before);
   const c=find();
   if(!c)return result("NOT_SENT","EDITOR_UNAVAILABLE");
+  if(probeOnly)return result("READY","EDITOR_READY");
   if(!empty(c.e))return result("NOT_SENT","DRAFT_PRESENT");
   if([...c.form.querySelectorAll(send)].some(e=>visible(e)&&enabled(e)))return result("NOT_SENT","SEND_ENABLED_WITH_EMPTY_DRAFT");
   const {e,form}=c;
@@ -120,12 +126,78 @@ async function composerSend(url,message,deadline){
   if(freshButtons.length!==1||freshButtons[0]!==buttons[0])return result("UNKNOWN","SEND_CONTROL_CHANGED");
   sent=true;freshButtons[0].click();
   const backgroundOK=bg()&&!foregroundSeen;
-  return result(backgroundOK?"CLICKED_UNVERIFIED":"UNKNOWN",backgroundOK?"SEND_CLICK_RETURNED":"FOREGROUND_OBSERVED_AFTER_CLICK");
+  return {...result(backgroundOK?"CLICKED_UNVERIFIED":"UNKNOWN",backgroundOK?"SEND_CLICK_RETURNED":"FOREGROUND_OBSERVED_AFTER_CLICK"),priorCount,priorIds,previousMatch};
  }catch(_){return result(attempted||sent?"UNKNOWN":"NOT_SENT","CONTROL_OPERATION_FAILED");}
  finally{
   document.removeEventListener("visibilitychange",watchForeground);
   window.removeEventListener("focus",watchForeground);
  }
+}
+
+
+// Background mode opens at most one temporary tab in the current window.
+// Never activate a tab or close one that was not created by this arm.
+async function closeOwned(a) {
+  if (!Number.isInteger(a.owned) || a.touched) return false;
+  try {
+    const t = await chrome.tabs.get(a.owned);
+    if (t.active || t.windowId !== a.win) return false;
+    if (t.url !== a.url && !(t.url === "about:blank" && t.pendingUrl === a.url)) return false;
+    await chrome.tabs.remove(a.owned);
+    a.owned = null;
+    return true;
+  } catch { return false; }
+}
+async function openOwned(a) {
+  if (current !== a || !scope(a.url) || !Number.isInteger(a.win)) return false;
+  const matches = (await chrome.tabs.query({url:a.url})).filter(t => t.url === a.url || t.pendingUrl === a.url);
+  if (matches.length || current !== a) return false;
+  const t = await chrome.tabs.create({windowId:a.win, url:a.url, active:false});
+  a.tab = a.owned = t.id;
+  a.touched = !!t.active;
+  if (current !== a || t.active || t.windowId !== a.win) {
+    await closeOwned(a);
+    return false;
+  }
+  return true;
+}
+function observeCompletion(url, message, previousCount, priorIds, previousMatch, external=false) {
+  if (location.href !== url || document.hasFocus()) return "CLOSE_ROUTE_OR_FOCUS";
+  if (external) {
+    if (document.readyState !== "complete") return "CLOSE_DOCUMENT_LOADING";
+    const buttons = [...document.querySelectorAll('button[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Zatrzymaj generowanie"]')];
+    if (buttons.some(el=>!el.hidden&&el.getClientRects().length&&getComputedStyle(el).visibility==="visible")) return "CLOSE_TURN_BUSY";
+    if (document.querySelector('dialog[open],[role="dialog"][aria-modal="true"]')) return "CLOSE_DIALOG_OPEN";
+    return "CLOSE_CONFIRMED";
+  }
+  const normalize = s => String(s ?? "").replace(/\s+/g," ").trim();
+  const role = name => {
+    const direct = [...document.querySelectorAll('[data-message-author-role="'+name+'"]')];
+    return direct.length ? direct : [...document.querySelectorAll('[data-turn="'+name+'"][data-testid^="conversation-turn-"]')];
+  };
+  const users = role("user");
+  const last = users.at(-1);
+  if (previousMatch || !last || !normalize(message) ||
+      (normalize(last.innerText) !== normalize(message) && normalize(last.textContent) !== normalize(message)))
+    return "CLOSE_MESSAGE_NOT_SEEN";
+  const reply = role("assistant").at(-1);
+  if (!reply || !normalize(reply.textContent) ||
+      !(last.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING))
+    return "CLOSE_REPLY_NOT_SEEN";
+  const visible = el => !el.hidden && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility === "visible";
+  const stop = [...document.querySelectorAll('button[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Zatrzymaj"],button[aria-label="Zatrzymaj generowanie"]')];
+  if (stop.some(visible) || reply.closest('[aria-busy="true"]'))
+    return "CLOSE_TURN_BUSY";
+  // A finished renderer exposes response actions. Do not equate any streamed
+  // text with completion; the preceding answer's toolbar is out of scope.
+  const turn = reply.closest('[data-turn="assistant"],[data-testid^="conversation-turn-"]');
+  const copy = turn?.querySelector('button[data-testid="copy-turn-action-button"],button[aria-label="Copy response"],button[aria-label="Kopiuj odpowiedź"]');
+  if (!copy || !visible(copy) || copy.disabled) return "CLOSE_ACTIONS_NOT_SEEN";
+  const id = last.getAttribute("data-message-id");
+  if ((id && priorIds.includes(id)) || (users.length <= previousCount && !id))
+    return "CLOSE_NEW_TURN_UNCERTAIN";
+  return "CLOSE_CONFIRMED";
 }
 
 function badge(text) { void chrome.action.setBadgeText({text}).catch(() => {}); }
@@ -146,6 +218,7 @@ async function tabGate(a) {
 function stop(a, text) {
   if (current !== a) return;
   current = null;
+  if (a.owned && !a.dispatched) void closeOwned(a);
   clearTimeout(a.timer);
   clearTimeout(a.watchdog);
   badge(text);
@@ -156,17 +229,50 @@ async function tick(a) {
   if (Date.now() >= a.deadline) return stop(a, "");
   try {
     clearTimeout(a.timer);
+    if (a.lazy && !a.owned) {
+      a.stage = "pending";
+      a.port.postMessage({op:"pending",url:a.url});
+      return;
+    }
     a.stage = "probe";
-    const gate = await tabGate(a);
+    let gate = await tabGate(a);
     if (current !== a) return;
+    if (a.lazy && gate === "TARGET_READY") {
+      const limit=Math.min(a.deadline,a.openAt+15000);
+      if (Date.now() >= limit) {
+        a.stage = "editor_timeout";
+        a.port.postMessage({op:"inspect",url:a.url,reason:"EDITOR_WAIT_EXPIRED"});
+        return;
+      }
+      let out;
+      try {
+        out = await chrome.scripting.executeScript({target:{tabId:a.tab},func:composerSend,args:[a.url,"",limit,true]});
+      } catch { gate = "EDITOR_PROBE_REJECTED"; }
+      if (current !== a) return;
+      if (gate === "EDITOR_PROBE_REJECTED") {
+        a.stage = "editor_timeout";
+        a.port.postMessage({op:"inspect",url:a.url,reason:gate});
+        return;
+      }
+      a.editorReady = out?.length === 1 && out[0].result?.outcome === "READY" ? (a.editorReady || 0)+1 : 0;
+      if (a.editorReady < 2) gate = "EDITOR_INITIALIZING";
+    } else { a.editorReady=0; }
     if (gate === "TARGET_READY") {
       a.stage = "claim";
-      a.port.postMessage({op:"claim",url:a.url});
+      a.port.postMessage({op:"claim",url:a.url,expectedId:a.expectedId});
     } else {
       a.stage = "inspect";
       a.port.postMessage({op:"inspect",url:a.url,reason:gate});
     }
   } catch { stop(a, "!"); }
+}
+function queryReceipt(a, job) {
+  return new Promise(resolve=>{
+    const timer=setTimeout(()=>{if(a.receipt)a.receipt=null;resolve(false);},1250);
+    a.receipt=value=>{clearTimeout(timer);a.receipt=null;resolve(value);};
+    a.stage="receipt";
+    a.port.postMessage({op:"receipt",id:job.id,lease:job.lease,url:a.url});
+  });
 }
 async function dispatch(a, job) {
   let invoked = false;
@@ -176,6 +282,7 @@ async function dispatch(a, job) {
     if (gate !== "TARGET_READY") result = {outcome:"NOT_SENT",reason:gate};
     if (Date.now() < a.deadline && gate === "TARGET_READY" && current === a) {
       invoked = true;
+      a.dispatched = true;
       const out = await chrome.scripting.executeScript({
         target:{tabId:a.tab}, func:composerSend, args:[a.url,job.text,a.deadline]});
       result = out.length === 1 && out[0].result
@@ -184,9 +291,36 @@ async function dispatch(a, job) {
   } catch {
     result = {outcome:invoked?"UNKNOWN":"NOT_SENT",reason:"INJECTION_ERROR"};
   }
+  if (a.owned && result.outcome === "NOT_SENT") await closeOwned(a);
+  if (a.owned && result.outcome === "CLICKED_UNVERIFIED" && Number.isInteger(result.priorCount)) {
+    try {
+      const limit=Math.min(a.deadline,Date.now()+34000);
+      let code="CLOSE_POLL_EXPIRED", settled=0, external=false, lastReceipt=Date.now();
+      while (current === a && !a.touched && Date.now() < limit) {
+        if (a.lazy && !external && Date.now()-lastReceipt>=1200) {
+          external=await queryReceipt(a,job);
+          lastReceipt=Date.now();
+          if(current!==a || a.touched)break;
+          a.stage="dispatch";
+        }
+        const out = await chrome.scripting.executeScript({target:{tabId:a.tab}, func:observeCompletion,
+          args:[a.url,job.text,result.priorCount,result.priorIds || [],!!result.previousMatch,external]});
+        code = out.length === 1 ? out[0].result : "CLOSE_NO_OBSERVATION";
+        if (code === "CLOSE_ROUTE_OR_FOCUS") break;
+        settled = code === "CLOSE_CONFIRMED" ? settled+1 : 0;
+        if (settled >= 2) {
+          code = await closeOwned(a) ? "BACKGROUND_TAB_CLOSED" : "CLOSE_TAB_NOT_OWNED";
+          break;
+        }
+        await new Promise(resolve=>setTimeout(resolve,450));
+      }
+      result.reason = typeof code === "string" && /^[A-Z_]{1,48}$/.test(code) ? code : "CLOSE_NO_OBSERVATION";
+    } catch { result.reason="CLOSE_OBSERVATION_FAILED"; }
+  }
   if (current !== a) return;
   a.stage = "finish";
   a.result = result.outcome;
+  a.closedOwned = result.reason === "BACKGROUND_TAB_CLOSED";
   a.port.postMessage({op:"finish",url:a.url,id:job.id,lease:job.lease,...result});
 }
 
@@ -194,38 +328,80 @@ async function arm(tab) {
   if (current) { stop(current, ""); return; }
   const url = tab.url;
   const pattern = scope(url);
-  if (!pattern || !Number.isInteger(tab.id) || tab.incognito) { badge("!"); return; }
+  if (!Number.isInteger(tab.id) || tab.incognito) { badge("!"); return; }
   try {
-    if (!await chrome.permissions.request({origins:[pattern]})) { badge("!"); return; }
-    connectArmed(tab);
+    const origin = pattern || "https://chatgpt.com/*";
+    if (!await chrome.permissions.request({origins:[origin]})) { badge("!"); return; }
+    connectArmed(tab, origin);
   } catch { badge("!"); }
 }
-function connectArmed(tab) {
+function connectArmed(tab, origin) {
   if (current) return;
   const url = tab.url;
   try {
     const port = chrome.runtime.connectNative(HOST);
-    const a = {port, tab:tab.id, url, stage:"arm", deadline:Date.now()+120000};
+    const a = {port, tab:tab.id, url, win:tab.windowId, stage:"arm", deadline:Date.now()+120000};
     current = a;
     a.watchdog = setTimeout(() => stop(a, "!"), 120000);
     port.onDisconnect.addListener(() => stop(a, "!"));
     port.onMessage.addListener(reply => {
       if (current !== a) return;
+      if (a.stage === "receipt" && a.receipt) { a.receipt(!!reply?.ok && !!reply?.confirmed); return; }
       if (!reply?.ok) return stop(a, "!");
-      if (a.stage === "finish") return stop(a, a.result === "CLICKED_UNVERIFIED" ? "1" : "!");
+      if (a.stage === "arm" && reply.backgroundUrl) {
+        a.lazy = true;
+        a.continuous = reply.continuous === true;
+        if (a.continuous) { clearTimeout(a.watchdog); a.deadline=Infinity; }
+        a.url = a.baseUrl = reply.backgroundUrl;
+        if (scope(a.url) !== origin) return stop(a, "!");
+        a.stage = "idle"; badge("ON"); void tick(a);
+        return;
+      }
+      if (a.stage === "pending" && reply.pendingId) {
+        const nextUrl = reply.pendingUrl || a.baseUrl;
+        if (scope(nextUrl) !== origin) return stop(a, "!");
+        a.url = nextUrl;
+        a.expectedId = reply.pendingId;
+        if (a.continuous) {
+          a.deadline=Date.now()+55000;
+          a.watchdog=setTimeout(()=>stop(a,"!"),55000);
+        }
+        a.stage = "opening";
+        void openOwned(a).then(ok => {
+          if (current !== a) return;
+          if (!ok) return stop(a, "!");
+          a.openAt = Date.now();
+          a.stage = "idle"; badge("ON"); void tick(a);
+        }).catch(() => stop(a, "!"));
+        return;
+      }
+      if (a.stage === "editor_timeout") return stop(a, "!");
+      if (a.stage === "finish") {
+        if (!(a.continuous && reply.repeat && a.closedOwned && !a.owned))
+          return stop(a, a.result === "CLICKED_UNVERIFIED" && !a.continuous ? "1" : "!");
+        clearTimeout(a.watchdog);
+        Object.assign(a,{stage:"idle",deadline:Infinity,tab:null,expectedId:null,url:a.baseUrl,
+          editorReady:0,touched:false,dispatched:false,closedOwned:false});
+        badge("ON"); void tick(a);
+        return;
+      }
+      if (a.stage === "claim" && reply.pendingChanged) return stop(a, "!");
       if (a.stage === "claim" && reply.job) {
         a.stage = "dispatch";
         void dispatch(a, reply.job).catch(() => stop(a, "!"));
         return;
       }
       a.stage = "idle"; badge("ON");
-      a.timer = setTimeout(() => void tick(a), 300);
+      a.timer = setTimeout(() => void tick(a), a.continuous && !a.owned ? 1000 : 300);
     });
-    port.postMessage({op:"arm",url});
+    port.postMessage({op:"arm",url,origin,version:6});
   } catch { badge("!"); }
 }
 function wakeOnTabEvent() { if (current?.stage === "idle") void tick(current); }
-chrome.tabs.onActivated.addListener(wakeOnTabEvent);
+chrome.tabs.onActivated.addListener(info => {
+  if (current?.owned === info.tabId) current.touched = true;
+  wakeOnTabEvent();
+});
 chrome.tabs.onUpdated.addListener((id, change) => {
   if (current?.tab === id || change.url === current?.url) wakeOnTabEvent();
 });
