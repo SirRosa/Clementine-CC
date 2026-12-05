@@ -116,7 +116,7 @@ def run():
                 wait_for(lambda: received, bool)
                 assert received == [("/fixture/authorized", msg)], received
                 assert active_url() == base + "/fixture/other"
-                assert target.evaluate("document.visibilityState") == "hidden"
+                assert not target.evaluate("document.hasFocus()"), "The recipient acquired real document focus"
                 assert foreground.locator("#prompt-textarea").inner_text() == ""
 
                 target.locator("#prompt-textarea").evaluate("(el) => { el.textContent = 'do not overwrite'; }")
