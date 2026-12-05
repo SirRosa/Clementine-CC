@@ -40,3 +40,5 @@ python cc-lite/bridge.py --state D:\Clementine-CC-Lite-State status "<ID-zleceni
 ```
 
 Adres, treść i ustawienia nie trafiają do repozytorium. Nie zapisuj katalogu stanu w publicznym repo, synchronizowanym folderze ani w profilu głównego CC. Treść potrzebna do doręczenia jest przechowywana przejściowo w lokalnej bazie, nie pojawia się w wyniku `status`.
+
+Weryfikacja lokalna: test mostka i zabezpieczeń przeszedł. Próba z rzeczywistym Chromium w komputerze chmurowym zatrzymała się na odmowie utworzenia gniazda systemowego przez proces przeglądarki, przed załadowaniem rozszerzenia. Przebieg osobnego CI lub test Windows musi dostarczyć ten dowód.
