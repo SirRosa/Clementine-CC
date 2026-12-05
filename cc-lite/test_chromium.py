@@ -86,6 +86,10 @@ def run():
                 target.goto(url)
                 foreground = ctx.new_page()
                 foreground.goto(base + "/fixture/other")
+                # Playwright emulates focus on every managed page by default. Test real Chrome focus.
+                focus_sessions = [ctx.new_cdp_session(page) for page in (target, foreground)]
+                for session in focus_sessions:
+                    session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
 
                 def arm(dest):
                     # Only the toolbar's permission/gesture prompt is replaced in the fixture.
