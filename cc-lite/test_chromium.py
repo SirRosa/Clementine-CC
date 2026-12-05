@@ -74,7 +74,7 @@ def run():
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             ctx = p.chromium.launch_persistent_context(
                 top / "profile", executable_path=os.environ.get("CHROMIUM_BIN", p.chromium.executable_path),
-                headless=True, env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")},
+                headless=not bool(os.environ.get("DISPLAY")), env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")},
                 args=[f"--disable-extensions-except={ext}", f"--load-extension={ext}"],
                 ignore_default_args=["--disable-extensions"],
             )
@@ -108,7 +108,7 @@ def run():
                 start = time.time()
                 activate(base + "/fixture/other")
                 result = wait_for(lambda: status(state, job), lambda x: x["status"] not in {"QUEUED", "CLAIMED"})
-                assert result["status"] == "CLICKED_UNVERIFIED", result
+                assert result["status"] == "CLICKED_UNVERIFIED", (result, active_url(), target.evaluate("document.visibilityState"), target.url)
                 wait_for(lambda: received, bool)
                 assert received == [("/fixture/authorized", msg)], received
                 assert active_url() == base + "/fixture/other"
