@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 FIXTURE = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/fixture/[a-z0-9-]+")
 LIVE = re.compile(r"https://chatgpt\.com/c/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -56,12 +57,39 @@ def database(state):
     return db
 
 
+def direct_target(value):
+    """Resolve a ChatGPT conversation link, never an arbitrary web destination."""
+    if not isinstance(value, str) or not value or len(value) > 4096 or any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("expected an https://chatgpt.com conversation URL")
+    parts = urlsplit(value)
+    if parts.scheme != "https" or parts.netloc.lower() != "chatgpt.com":
+        raise ValueError("expected an https://chatgpt.com conversation URL")
+    path = parts.path.lower()
+    project_link = re.fullmatch(r"/g/[a-z0-9_-]+(/c/[0-9a-f-]+)", path)
+    if project_link:
+        path = project_link[1]
+    result = "https://chatgpt.com" + path
+    if not LIVE.fullmatch(result):
+        raise ValueError("expected an existing ChatGPT conversation URL, not a share link")
+    return result
+
+
+def target_allowed(cfg, url):
+    if cfg.get("direct_url") is True:
+        return isinstance(url, str) and LIVE.fullmatch(url) is not None
+    return url in (cfg.get("routes") or {"default": cfg["url"]}).values()
+
+
 def config(state):
     value = json.loads((state / "config.json").read_text(encoding="utf-8"))
     mode, url = value["mode"], value["url"]
     pattern = {"fixture": FIXTURE, "live": LIVE}.get(mode)
     if not pattern or not pattern.fullmatch(url):
         raise ValueError("invalid configured destination")
+    if "direct_url" in value and (value["direct_url"] is not True or mode != "live" or
+                                  value.get("background_tab") is not True or value.get("continuous") is not True):
+        raise ValueError("direct URLs require live background continuous mode")
     if "routes" in value:
         routes = value["routes"]
         if not (value.get("background_tab") is True and value.get("continuous") is True):
@@ -96,7 +124,7 @@ def operate(state, request, arm):
                 return {"ok": False}
             continuous = cfg.get("continuous") is True
             arm.update(url=cfg["url"], until=float("inf") if continuous else time.monotonic() + 120,
-                       lazy=True, continuous=continuous, routes=cfg.get("routes"))
+                       lazy=True, continuous=continuous, routes=cfg.get("routes"), direct=cfg.get("direct_url"))
             heartbeat(state, arm, "WAITING_FOR_JOB")
             return {"ok": True, "backgroundUrl": cfg["url"], "continuous": continuous}
         if request.get("url") != cfg["url"]:
@@ -104,7 +132,8 @@ def operate(state, request, arm):
         arm.update(url=cfg["url"], until=time.monotonic() + 120)
         heartbeat(state, arm, "ARMED")
         return {"ok": True}
-    if not arm or cfg["url"] != arm.get("url") or cfg.get("routes") != arm.get("routes"):
+    if (not arm or cfg["url"] != arm.get("url") or cfg.get("routes") != arm.get("routes") or
+            cfg.get("direct_url") != arm.get("direct")):
         return {"ok": False}
     target = arm.get("activeTarget", cfg["url"])
     if request.get("url") != (cfg["url"] if op == "pending" else target):
@@ -124,9 +153,9 @@ def operate(state, request, arm):
             if not row:
                 return {"ok": True, "pendingId": None}
             destination = row["target"] or cfg["url"]
-            if destination not in (arm["routes"].values() if arm.get("routes") else [cfg["url"]]):
+            if not target_allowed(cfg, destination):
                 return {"ok": False}
-            if arm.get("routes") and not row["target"]:
+            if (arm.get("routes") or arm.get("direct")) and not row["target"]:
                 return {"ok": False}
             arm["pendingId"] = row["id"]
             arm["activeTarget"] = destination
@@ -197,16 +226,25 @@ def native(state):
         writer.flush()
 
 
-def enqueue(state, message, alias=None):
+def enqueue(state, message, alias=None, *, url=None):
     if not message.strip() or len(message.encode("utf-8")) > 8192 or "\x00" in message:
         raise ValueError("message must contain 1–8192 UTF-8 bytes and no NUL")
     cfg = config(state)
     routes = cfg.get("routes")
-    if routes is not None and (not isinstance(alias,str) or alias.lower() not in routes):
-        raise ValueError("select a registered recipient alias")
-    if routes is None and alias is not None:
+    if url is not None:
+        if cfg.get("direct_url") is not True or alias is not None:
+            raise ValueError("select direct mode and provide just one recipient")
+        destination = direct_target(url)
+    elif routes is not None:
+        if not isinstance(alias, str) or alias.lower() not in routes:
+            raise ValueError("select a registered recipient alias or pass --url")
+        destination = routes[alias.lower()]
+    elif alias is not None:
         raise ValueError("address book is not configured")
-    destination = routes[alias.lower()] if routes is not None else cfg["url"]
+    elif cfg.get("direct_url") is True:
+        raise ValueError("pass --url to select a recipient")
+    else:
+        destination = cfg["url"]
     with contextlib.closing(database(state)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         expire(db)
@@ -242,7 +280,9 @@ def main():
     sub.add_parser("ready")
     send = sub.add_parser("send")
     send.add_argument("--file", type=Path, help="UTF-8 message file, defaults to stdin")
-    send.add_argument("--to", help="Recipient alias from the local address book")
+    target = send.add_mutually_exclusive_group()
+    target.add_argument("--to", help="Optional recipient alias from the local address book")
+    target.add_argument("--url", help="ChatGPT conversation URL (no address book lookup)")
     sub.add_parser("contacts")
     confirm = sub.add_parser("confirm-delivery")
     confirm.add_argument("id")
@@ -276,12 +316,12 @@ def main():
                     raw = file.read(8193)
             else:
                 raw = sys.stdin.buffer.read(8193)
-            result = enqueue(state, raw.decode("utf-8"),args.to)
+            result = enqueue(state, raw.decode("utf-8"), args.to, url=args.url)
         elif args.action == "contacts":
             result = {"contacts":config(state).get("routes",{})}
         elif args.action == "confirm-delivery":
             cfg = config(state)
-            if (not re.fullmatch(r"[a-f0-9]{32}",args.id) or args.url not in (cfg.get("routes") or {"default":cfg["url"]}).values()
+            if (not re.fullmatch(r"[a-f0-9]{32}",args.id) or not target_allowed(cfg, args.url)
                 or args.user_message_id == args.assistant_message_id):
                 raise ValueError("invalid delivery confirmation")
             for ident in (args.user_message_id,args.assistant_message_id):
