@@ -108,7 +108,7 @@ def run():
                 start = time.time()
                 activate(base + "/fixture/other")
                 result = wait_for(lambda: status(state, job), lambda x: x["status"] not in {"QUEUED", "CLAIMED"})
-                assert result["status"] == "CLICKED_UNVERIFIED", (result, active_url(), target.evaluate("document.visibilityState"), target.url)
+                assert result["status"] == "CLICKED_UNVERIFIED", (result, active_url(), target.evaluate("document.hasFocus()"), target.url)
                 wait_for(lambda: received, bool)
                 assert received == [("/fixture/authorized", msg)], received
                 assert active_url() == base + "/fixture/other"
