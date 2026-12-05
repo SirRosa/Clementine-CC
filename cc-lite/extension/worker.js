@@ -21,7 +21,7 @@ function composerSend(url, message) {
     return matches.length === 1 ? matches[0] : null;
   };
   const stillTarget = () => window.top === window && location.href === url &&
-    document.visibilityState === "hidden";
+    !document.hasFocus();
   const busy = () => Array.from(document.querySelectorAll(
     'button[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Zatrzymaj"]'
   )).some(visible);
