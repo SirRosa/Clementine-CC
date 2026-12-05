@@ -59,7 +59,7 @@ function runComposer(func, args) {
   const location = {href:url};
   const window = {}; window.top=window;
   const document = {
-    get visibilityState() {return selected === 1 ? "visible" : "hidden";},
+    hasFocus:() => selected === 1,
     querySelector:() => null,
     querySelectorAll: selector => selector === "#prompt-textarea" ? [field]
       : selector.includes("stop-button") ? (busy?[send]:[]) : [send],
