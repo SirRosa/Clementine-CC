@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Clementine CC Lite",
+  "version": "0.1.0",
+  "minimum_chrome_version": "120",
+  "description": "One authorized background delivery to one configured test conversation.",
+  "permissions": [
+    "nativeMessaging",
+    "scripting",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "CC Lite: click on the configured test tab to arm or disarm"
+  }
+}
