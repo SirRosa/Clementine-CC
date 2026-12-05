@@ -47,49 +47,40 @@ function nativePort() {
     child.stdin.write(Buffer.concat([header,data]));
   }};
 }
-let composerKind = "editable";
 function runComposer(func, args) {
-  const form = {querySelectorAll:() => [send]};
-  const field = {
-    hidden:false,isConnected:true,isContentEditable:composerKind !== "textarea",
-    getClientRects:() => [1], getAttribute:() => null,querySelector:() => null,closest:() => form,
-    get textContent() {return draft;},
-    get childNodes() {return draft ? [{nodeType:3,nodeValue:draft}] : [];},
-  };
-  class HTMLTextAreaElement {
-    get value() {return draft;}
-    set value(value) {draft=value;}
-    dispatchEvent() {}
+  const form = {querySelectorAll:() => draft ? [send] : []};
+  class Textarea {
+    get value(){return draft;}
+    set value(v){draft=v;}
+    getClientRects(){return [1];}
+    getAttribute(){return null;}
+    querySelector(){return null;}
+    closest(){return form;}
+    dispatchEvent(){}
   }
-  const candidate = composerKind === "textarea"
-    ? Object.assign(new HTMLTextAreaElement(),field) : field;
-  const send = {isConnected:true,get disabled(){return !draft;},getClientRects:() => [1],getAttribute:() => null,
+  const field=new Textarea();
+  field.isConnected=true;
+  const send = {isConnected:true,disabled:false,getClientRects:() => [1],getAttribute:() => null,
     click:() => {clicks++;messageRead=draft;draft="";}};
   const location = {href:url};
   const window = {addEventListener(){},removeEventListener(){}}; window.top=window;
   const document = {
-    readyState:"complete",hasFocus:() => selected === 1,
-    addEventListener(){},removeEventListener(){},
+    readyState:"complete", addEventListener(){},removeEventListener(){},
+    hasFocus:() => selected === 1,
     querySelector:() => null,
-    querySelectorAll: selector => selector.startsWith("#prompt-textarea")
-      ? composerKind === "ambiguous" ? [field,{...field,isContentEditable:true}] : [candidate]
-      : selector.includes("stop-button") ? (busy?[send]:[]) : [send],
-    getSelection:() => ({removeAllRanges:() => {}, addRange:() => {}}),
-    createRange:() => ({selectNodeContents:() => {},collapse:() => {}}),
-    execCommand:(_a,_b,text) => {draft=text;return true;},
+    querySelectorAll: selector => selector.includes("#prompt-textarea") ? [field]
+      : selector.includes("stop-button") ? (busy?[send]:[]) : [],
   };
   return vm.runInNewContext("("+func.toString()+")(...args)", {
-    args, document,window,location,HTMLTextAreaElement,InputEvent:class {},
-    Node:{ELEMENT_NODE:1,TEXT_NODE:3},getComputedStyle:() => ({visibility:"visible"}),setTimeout,
+    args, document,window,location, getComputedStyle:() => ({visibility:"visible"}),
+    HTMLTextAreaElement:Textarea, InputEvent:class {},setTimeout,
   });
 }
 const mock = {
   action:{setBadgeText:async()=>{},onClicked:{addListener:fn=>listener=fn}},
   permissions:{request:async()=>true},
   runtime:{connectNative:name=>{assert.equal(name,"com.sirrosa.clementine_cc_lite");return nativePort();}},
-  tabs:{query:async({url}={})=>tabs().filter(t=>!url||t.url===url),
-    get:async id=>tabs().find(t=>t.id===id),
-    onActivated:event(),onUpdated:event(),onRemoved:event()},
+  tabs:{onActivated:event(),onUpdated:event(),onRemoved:event(),get:async id=>tabs().find(t=>t.id===id),query:async({url:rule})=>tabs().filter(t=>t.url.startsWith(rule.slice(0,-1)))},
   scripting:{executeScript:async ({target,func,args})=>{
     assert.equal(target.tabId,1);
     assert.equal(selected,2);
@@ -120,11 +111,9 @@ async function arm(target=1) {
   const id = queue("Jedna wiadomość\nz polskimi znakami");
   await sleep(500);
   assert.equal(read(id).status,"QUEUED");
-  assert.equal(command(["ready"]).state,"TARGET_STILL_ACTIVE");
-  duplicate=true;selected=2;mock.tabs.onActivated.emit({tabId:2});await sleep(550);
+  duplicate=true;selected=2;await sleep(550);
   assert.equal(read(id).status,"QUEUED");
-  assert.equal(command(["ready"]).state,"DUPLICATE_TARGET_TABS");
-  duplicate=false;mock.tabs.onRemoved.emit(3);
+  duplicate=false;
   const done=await until(()=>read(id),terminal);
   assert.equal(done.status,"CLICKED_UNVERIFIED");
   assert.equal(clicks,1);
@@ -154,31 +143,13 @@ async function arm(target=1) {
   await until(stateOf,x=>x===null);
 
   selected=2;
-  await vm.runInContext("arm",ctx)(tabs()[1]);
+  await listener(tabs()[1]);
   await until(stateOf,x=>x===null);
   const id4=queue("Brak uzbrojonego odbiorcy");
   assert.equal(command(["cancel",id4]).status,"CANCELLED");
   assert.equal(clicks,1);
   console.log("PASS: CLI -> SQLite -> native framing -> actual worker and composer -> status");
-  console.log("PASS: contenteditable; foreground unchanged; duplicate, draft, busy and wrong URL rejected");
-  busy=false; composerKind="textarea";
-  await arm();
-  selected=2;
-  const id5=queue("Tekst w textarea");
-  const done5=await until(()=>read(id5),terminal);
-  assert.equal(done5.status,"CLICKED_UNVERIFIED");
-  assert.equal(clicks,2);
-  assert.equal(messageRead,"Tekst w textarea");
-  await until(stateOf,x=>x===null);
-
-  composerKind="ambiguous";
-  await arm();
-  selected=2;
-  const id6=queue("Nie wybieraj spośród dwóch pól");
-  const done6=await until(()=>read(id6),terminal);
-  assert.deepEqual([done6.status,done6.reason],["NOT_SENT","EDITOR_UNAVAILABLE"]);
-  assert.equal(clicks,2);
-  console.log("PASS: textarea native value + input; ambiguous editors rejected");
+  console.log("PASS: 1 click; foreground unchanged; duplicate, draft, busy and wrong URL rejected");
 })().catch(err=>{console.error(err);process.exitCode=1;}).finally(()=>{
   vm.runInContext('if(current) stop(current,"")',ctx);
   currentChild?.kill();

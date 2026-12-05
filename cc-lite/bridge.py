@@ -1,6 +1,8 @@
 """One-shot, local Native Messaging bridge. Standard library only."""
 import argparse
 import contextlib
+import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -14,11 +16,19 @@ from urllib.parse import urlsplit
 FIXTURE = re.compile(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/fixture/[a-z0-9-]+")
 LIVE = re.compile(r"https://chatgpt\.com/c/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 OUTCOMES = {"NOT_SENT", "CLICKED_UNVERIFIED", "UNKNOWN"}
-TERMINAL = OUTCOMES | {"EXPIRED", "CANCELLED"}
+TERMINAL = OUTCOMES | {"EXPIRED", "CANCELLED", "DELIVERED"}
+TURN_EVENTS = {"DELIVERED", "TURN_FINISHED", "TAB_CLOSED", "TAB_LEFT_OPEN",
+               "OBSERVATION_EXPIRED", "OBSERVATION_SUPERSEDED",
+               "WATCH_STARTED", "WATCH_PAGE_LOADING", "WATCH_USER_TURN_MISSING",
+               "WATCH_USER_ID_MISSING", "WATCH_USER_TEXT_NOT_MATCHED", "WATCH_USER_TURN_NOT_FRESH",
+               "WATCH_REPLY_NOT_FINAL", "WATCH_TAB_GONE", "WATCH_TAB_MOVED_OR_DISCARDED",
+               "WATCH_ROUTE_CHANGED", "WATCH_READ_REJECTED", "WATCH_READ_UNAVAILABLE",
+               "WATCH_INTERNAL_ERROR"}
 TAB_GATES = {"TARGET_CLOSED", "TARGET_URL_NOT_VISIBLE", "TARGET_URL_CHANGED",
              "TARGET_STILL_ACTIVE", "TARGET_DISCARDED", "TARGET_LOADING",
              "DUPLICATE_TARGET_TABS", "TARGET_NOT_UNIQUE", "EDITOR_INITIALIZING",
-             "EDITOR_PROBE_REJECTED", "EDITOR_WAIT_EXPIRED"}
+             "EDITOR_PROBE_REJECTED", "EDITOR_WAIT_EXPIRED", "TAB_UNAVAILABLE",
+             "TARGET_TURN_OBSERVED", "DRAFT_PRESENT", "BUSY_OR_DIALOG", "FOREGROUND_OBSERVED"}
 
 
 def heartbeat(state, arm, reason, min_interval=1):
@@ -27,6 +37,8 @@ def heartbeat(state, arm, reason, min_interval=1):
     if arm.get("last_reason") == reason and now - arm.get("last_report", 0) < min_interval:
         return
     row = {"state": reason, "at": now}
+    if arm.get("version") is not None:
+        row["observer_protocol"] = arm["version"]
     tmp = state / ("readiness-" + uuid.uuid4().hex + ".tmp")
     try:
         with tmp.open("x", encoding="utf-8") as file:
@@ -54,6 +66,16 @@ def database(state):
         if "target" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
             db.execute("ALTER TABLE jobs ADD COLUMN target TEXT")
         db.commit()
+    db.execute("""CREATE TABLE IF NOT EXISTS turn_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, kind TEXT NOT NULL,
+        at REAL NOT NULL, UNIQUE(job,kind)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS job_payload_hash (
+        job TEXT PRIMARY KEY, digest TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_receipts (
+        job TEXT PRIMARY KEY, user_id TEXT NOT NULL, reply_id TEXT NOT NULL, observed REAL NOT NULL
+    )""")
     return db
 
 
@@ -112,6 +134,41 @@ def expire(db):
         WHERE status='CLAIMED' AND claimed<=?""", (now, now - 45))
 
 
+def ingest_turn_events(db, events):
+    if not isinstance(events, list) or len(events) > 8:
+        raise ValueError("invalid event batch")
+    for event in events:
+        if not isinstance(event, dict) or event.get("kind") not in TURN_EVENTS:
+            raise ValueError("invalid turn event")
+        kind, job = event["kind"], event.get("id")
+        row = db.execute("SELECT status FROM jobs WHERE id=? AND lease=?", (job,event.get("lease"))).fetchone()
+        if not row or row["status"] not in {"CLICKED_UNVERIFIED","DELIVERED"}:
+            raise ValueError("event has no matching delivery lease")
+        if kind == "TURN_FINISHED" and row["status"] != "DELIVERED":
+            raise ValueError("turn finish requires delivery")
+        if kind == "TAB_CLOSED" and not db.execute(
+                "SELECT 1 FROM turn_events WHERE job=? AND kind='TURN_FINISHED'",(job,)).fetchone():
+            raise ValueError("automatic close requires observed turn finish")
+        db.execute("INSERT OR IGNORE INTO turn_events(job,kind,at) VALUES(?,?,?)",(job,kind,time.time()))
+        if kind == "DELIVERED":
+            db.execute("UPDATE jobs SET status='DELIVERED',reason='USER_MESSAGE_OBSERVED' WHERE id=?",(job,))
+    db.execute("DELETE FROM turn_events WHERE at < ?", (time.time()-7*86400,))
+    return len(events)
+
+
+def read_turn_events(state, after=0, wait=0):
+    if after < 0 or not 0 <= wait <= 120:
+        raise ValueError("invalid cursor or wait (0-120 seconds)")
+    end = time.monotonic() + wait
+    while True:
+        with contextlib.closing(database(state)) as db:
+            rows = db.execute(
+                "SELECT seq,job,kind,at FROM turn_events WHERE seq>? ORDER BY seq LIMIT 100",(after,)).fetchall()
+        if rows or time.monotonic() >= end:
+            return {"events":[dict(row) for row in rows],"cursor":rows[-1]["seq"] if rows else after}
+        time.sleep(0.2)
+
+
 def operate(state, request, arm):
     cfg = config(state)
     op = request.get("op")
@@ -120,11 +177,12 @@ def operate(state, request, arm):
             return {"ok": False}
         if cfg.get("background_tab") is True:
             pattern = "https://chatgpt.com/*" if cfg["mode"] == "live" else "http://127.0.0.1/*"
-            if request.get("origin") != pattern or request.get("version") != 6:
+            if request.get("origin") != pattern or request.get("version") not in {6,7,8}:
                 return {"ok": False}
             continuous = cfg.get("continuous") is True
             arm.update(url=cfg["url"], until=float("inf") if continuous else time.monotonic() + 120,
-                       lazy=True, continuous=continuous, routes=cfg.get("routes"), direct=cfg.get("direct_url"))
+                       lazy=True, continuous=continuous, routes=cfg.get("routes"), direct=cfg.get("direct_url"),
+                       version=request["version"])
             heartbeat(state, arm, "WAITING_FOR_JOB")
             return {"ok": True, "backgroundUrl": cfg["url"], "continuous": continuous}
         if request.get("url") != cfg["url"]:
@@ -149,9 +207,10 @@ def operate(state, request, arm):
         expire(db)
         if op == "pending" and arm.get("lazy") and not arm.get("job") and time.monotonic() < arm["until"]:
             heartbeat(state, arm, "WAITING_FOR_JOB")
+            accepted = ingest_turn_events(db,request.get("events",[])) if arm["version"] in {7,8} else 0
             row = db.execute("SELECT id,target FROM jobs WHERE status='QUEUED'").fetchone()
             if not row:
-                return {"ok": True, "pendingId": None}
+                return {"ok": True, "pendingId": None, "eventsAccepted":accepted}
             destination = row["target"] or cfg["url"]
             if not target_allowed(cfg, destination):
                 return {"ok": False}
@@ -159,7 +218,18 @@ def operate(state, request, arm):
                 return {"ok": False}
             arm["pendingId"] = row["id"]
             arm["activeTarget"] = destination
-            return {"ok": True, "pendingId": row["id"], "pendingUrl": destination}
+            return {"ok": True, "pendingId": row["id"], "pendingUrl": destination, "eventsAccepted":accepted}
+        if op == "decline" and arm.get("version") in {7,8} and not arm.get("job"):
+            reason = request.get("reason")
+            key = request.get("expectedId")
+            if reason not in TAB_GATES or not key or key != arm.get("pendingId"):
+                return {"ok":False}
+            db.execute("""UPDATE jobs SET status='NOT_SENT',reason=?,finished=?,text=NULL
+                WHERE id=? AND status='QUEUED' AND (target=? OR (target IS NULL AND ?=?))""",
+                       (reason,time.time(),key,target,target,cfg["url"]))
+            arm.pop("activeTarget",None)
+            arm.pop("pendingId",None)
+            return {"ok":True,"repeat":arm.get("continuous") is True}
         if op == "claim":
             if arm.get("job") or time.monotonic() >= arm["until"]:
                 return {"ok": False}
@@ -191,7 +261,8 @@ def operate(state, request, arm):
                 WHERE id=? AND lease=? AND status='CLAIMED'""",
                 (outcome, reason, time.time(), request["id"], request.get("lease")))
             repeat = cur.rowcount == 1 and arm.get("continuous") is True and (
-                outcome == "CLICKED_UNVERIFIED" and reason == "BACKGROUND_TAB_CLOSED")
+                outcome in {"CLICKED_UNVERIFIED","NOT_SENT"} if arm.get("version") in {7,8} else
+                (outcome == "CLICKED_UNVERIFIED" and reason == "BACKGROUND_TAB_CLOSED"))
             if repeat:
                 arm.pop("job", None)
                 arm.pop("activeTarget", None)
@@ -253,7 +324,57 @@ def enqueue(state, message, alias=None, *, url=None):
         key, now = uuid.uuid4().hex, time.time()
         db.execute("INSERT INTO jobs(id,text,status,expires,queued,target) VALUES(?,?,'QUEUED',?,?,?)",
                    (key, message, now + 90, now, destination))
+        db.execute("INSERT INTO job_payload_hash VALUES(?,?)",(key,payload_digest(message)))
         return {"id": key, "status": "QUEUED", "target": destination}
+
+
+def payload_digest(text):
+    return hashlib.sha256(text.replace("\r\n","\n").replace("\r","\n").encode("utf-8")).hexdigest()
+
+
+def record_history(state, job, data):
+    # Trusted local caller passes two visible messages from the authorized
+    # conversation reader. This operation never enables sending or tab closing.
+    if not re.fullmatch(r"[a-f0-9]{32}", job) or not isinstance(data,dict):
+        raise ValueError("invalid job or evidence")
+    url = direct_target(data.get("url"))
+    msgs = data.get("messages")
+    if not isinstance(msgs,list) or len(msgs)!=2 or not all(isinstance(m,dict) for m in msgs):
+        raise ValueError("expected an adjacent user and assistant pair")
+    u,a=msgs
+    ids=[]; dates=[]
+    event="HISTORY_REPLY_VISIBLE" if a.get("content_omitted") is True else "HISTORY_RESPONSE"
+    for msg,role in ((u,"user"),(a,"assistant")):
+        if (msg.get("role")!=role or type(msg.get("content_omitted")) is not bool
+            or (role=="user" and msg["content_omitted"])
+            or not isinstance(msg.get("text"),str) or not msg["text"].strip()):
+            raise ValueError("response pair was absent or incomplete")
+        ident=msg.get("message_id")
+        if not isinstance(ident,str) or str(uuid.UUID(ident))!=ident:
+            raise ValueError("expected canonical message ID")
+        link=urlsplit(msg.get("url",""))
+        if direct_target(msg.get("url"))!=url or link.query!="messageId="+ident:
+            raise ValueError("message not bound to target")
+        dt=datetime.datetime.fromisoformat(msg.get("created_at","").replace("Z","+00:00"))
+        if dt.tzinfo is None: raise ValueError("expected timestamp timezone")
+        ids.append(ident); dates.append(dt.timestamp())
+    if ids[0]==ids[1] or dates[1]<dates[0] or dates[1]>time.time()+5:
+        raise ValueError("evidence timestamps or message IDs do not agree")
+    with contextlib.closing(database(state)) as db,db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("""SELECT j.target,j.status,j.claimed,h.digest FROM jobs j
+            JOIN job_payload_hash h ON h.job=j.id WHERE j.id=?""",(job,)).fetchone()
+        if (not row or row["target"]!=url or row["status"] not in {"CLICKED_UNVERIFIED","DELIVERED"}
+            or row["claimed"] is None or dates[0]<row["claimed"]-2
+            or payload_digest(u["text"])!=row["digest"]):
+            raise ValueError("history evidence does not match the authorized prior send")
+        existing=db.execute("SELECT user_id,reply_id FROM history_receipts WHERE job=?",(job,)).fetchone()
+        if existing and tuple(existing)!=tuple(ids): raise ValueError("different evidence already recorded")
+        at=time.time()
+        db.execute("INSERT OR IGNORE INTO history_receipts VALUES(?,?,?,?)",(job,*ids,at))
+        db.execute("INSERT OR IGNORE INTO turn_events(job,kind,at) VALUES(?,?,?)",(job,event,at))
+    return {"job":job,"source":"history","status":event,"ready":False,
+            "user_message_id":ids[0],"assistant_message_id":ids[1]}
 
 
 def status(state, key, cancel=False):
@@ -266,7 +387,12 @@ def status(state, key, cancel=False):
         row = db.execute("SELECT id,status,queued,claimed,finished,reason FROM jobs WHERE id=?", (key,)).fetchone()
         if not row:
             raise ValueError("unknown request")
-        return dict(row)
+        result=dict(row)
+        evidence=db.execute("""SELECT kind,at FROM turn_events
+            WHERE job=? AND kind IN ('HISTORY_RESPONSE','HISTORY_REPLY_VISIBLE')
+            ORDER BY (kind='HISTORY_RESPONSE') DESC,seq DESC LIMIT 1""",(key,)).fetchone()
+        if evidence: result["history"]=dict(evidence)
+        return result
 
 
 def main():
@@ -278,11 +404,16 @@ def main():
     init.add_argument("--live", action="store_true")
     sub.add_parser("native")
     sub.add_parser("ready")
+    events = sub.add_parser("events")
+    events.add_argument("--after",type=int,default=0)
+    events.add_argument("--wait",type=float,default=0)
     send = sub.add_parser("send")
     send.add_argument("--file", type=Path, help="UTF-8 message file, defaults to stdin")
     target = send.add_mutually_exclusive_group()
     target.add_argument("--to", help="Optional recipient alias from the local address book")
     target.add_argument("--url", help="ChatGPT conversation URL (no address book lookup)")
+    history=sub.add_parser("history-receipt")
+    history.add_argument("id")
     sub.add_parser("contacts")
     confirm = sub.add_parser("confirm-delivery")
     confirm.add_argument("id")
@@ -317,6 +448,12 @@ def main():
             else:
                 raw = sys.stdin.buffer.read(8193)
             result = enqueue(state, raw.decode("utf-8"), args.to, url=args.url)
+        elif args.action == "events":
+            result = read_turn_events(state,args.after,args.wait)
+        elif args.action == "history-receipt":
+            raw=sys.stdin.buffer.read(128001)
+            if len(raw)>128000: raise ValueError("history evidence too large")
+            result=record_history(state,args.id,json.loads(raw.decode("utf-8")))
         elif args.action == "contacts":
             result = {"contacts":config(state).get("routes",{})}
         elif args.action == "confirm-delivery":
